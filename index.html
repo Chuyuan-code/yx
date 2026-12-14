@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>夹夹鸟 · 30秒极限</title>
+<style>
+    *{margin:0;padding:0;box-sizing:border-box;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;}
+    html,body{width:100%;height:100%;overflow:hidden;background:#d8d5cc;}
+    body{
+        display:flex;flex-direction:column;justify-content:center;align-items:center;
+        font-family:'Courier New',Courier,monospace;
+        padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    .game-wrapper{
+        background:#f7f6f1;padding:10px;border-radius:14px;
+        border:2px solid #1a1a1a;box-shadow:6px 6px 0 #1a1a1a;
+        display:flex;flex-direction:column;
+        width:100%;max-width:480px;
+    }
+    .info-bar{
+        display:flex;justify-content:space-between;align-items:center;
+        padding:2px 2px 8px;color:#1a1a1a;font-weight:bold;font-size:15px;letter-spacing:1px;
+    }
+    .board{background:#fff;padding:4px 12px;border-radius:30px;border:2px solid #1a1a1a;white-space:nowrap;}
+    .board.time{font-variant-numeric:tabular-nums;}
+    .board.time.danger{background:#e63946;color:#fff;animation:blink .5s steps(2) infinite;}
+    @keyframes blink{50%{opacity:.45}}
+    .bar-wrap{flex:1;margin:0 8px;height:14px;background:#fff;border:2px solid #1a1a1a;border-radius:30px;overflow:hidden;position:relative;}
+    .bar-in{position:absolute;left:0;top:0;bottom:0;width:100%;background:#2a9d8f;transition:background .2s;}
+    .bar-in.thin{background:#e63946;}
+    canvas{display:block;width:100%;height:auto;border-radius:8px;border:2px solid #1a1a1a;touch-action:none;}
+    .hint{text-align:center;color:#555;font-size:11px;padding:8px 0 2px;}
+    .hint span{background:#fff;border:1.5px solid #1a1a1a;padding:3px 10px;border-radius:30px;display:inline-block;}
+    #err{position:fixed;left:0;right:0;top:0;background:#e63946;color:#fff;font:12px monospace;padding:8px;display:none;z-index:99;white-space:pre-wrap;}
+</style>
+</head>
+<body>
+<div id="err"></div>
+<div class="game-wrapper">
+    <div class="info-bar">
+        <div class="board">🏆 <span id="scoreDisplay">0</span></div>
+        <div class="bar-wrap"><div class="bar-in" id="pipeBar"></div></div>
+        <div class="board time" id="timeBoard">⏱ <span id="timeDisplay">30.0</span></div>
+    </div>
+    <canvas id="gameCanvas" width="480" height="640"></canvas>
+    <div class="hint"><span>👆 按住 = 水管合拢夹鸟 · 夹到「不」字黑鸟水管缩 40% · 30 秒没夹到就收工</span></div>
+</div>
+<script>
+(function(){
+    var canvas = document.getElementById('gameCanvas');
+    var ctx = canvas.getContext('2d');
+    var scoreEl = document.getElementById('scoreDisplay');
+    var timeEl = document.getElementById('timeDisplay');
+    var timeBd = document.getElementById('timeBoard');
+    var pipeBar = document.getElementById('pipeBar');
+
+    // ================= 可调参数 =================
+    var W = 480, H = 640;
+    var PIPE_X = W / 2; // 水管锁死屏幕正中，鸟只在它的 x 通道里
+    var PIPE_W_BASE = 72; // 初始水管宽度
+    var PIPE_W_MIN = 10; // 缩到这么窄就真的夹不动了（失败保护线）
+    var SHRINK_RATIO = 0.40; // 压到黑鸟 → 宽度少 40%
+    var GAP_BASE = 190; // 松手时的缝（鸟在里头飞）
+    var GAP_SHUT = 6; // 按住合拢后的缝（比鸟瘦 → 必扁）
+    var CLOSE_SPEED = 0.85; // 合拢速度（越大越凶）
+    var OPEN_SPEED = 0.16; // 回弹速度（慢点，好连夹）
+    var ROUND_SECONDS = 30; // 30 秒内没夹到鸟就失败
+    var BIRD_R_MIN = 13, BIRD_R_MAX = 17;
+    var BIRD_SPEED_BASE = 1.5, BIRD_SPEED_INC = 0.18, BIRD_SPEED_MAX = 3.4;
+    var SPAWN_BASE = 70, SPAWN_MIN = 34;
+    var MAX_IN_PIPE = 3;
+    var BLACK_CHANCE = 0.22;
+    var OVERLAP_EPS = 0.5;
+    var GRACE_PX = 26;
+
+    var INK = '#1a1a1a', PAPER = '#f7f6f1', GREY_LINE = '#c9c6bd', BLACK_COLOR = '#111111';
+    var BIRD_COLORS = ['#e63946','#f4a261','#2a9d8f','#e9c46a','#9b5de5','#f15bb5','#00bbf9','#00f5d4'];
+
+    // ================= 状态 =================
+    var pipeW, gap, holding, score, missed, state, birds, particles, clouds;
+    var spawnTimer, gameTime, groundOffset, shake, timeLeft, sinceSquash, msg, best = 0;
+    try { best = parseInt(localStorage.getItem('jiajia_best')||'0',10) || 0; } catch(e) {}
+
+    function rnd(a,b){ return a + Math.random()*(b-a); }
+
+    function reset(){
+        pipeW = PIPE_W_BASE;
+        gap = GAP_BASE;
+        holding = false;
+        score = 0; missed = 0;
+        state = 'play';
+        birds = []; particles = [];
+        spawnTimer = SPAWN_BASE;
+        gameTime = 0; groundOffset = 0; shake = 0;
+        timeLeft = ROUND_SECONDS;
+        sinceSquash = 0;
+        msg = '';
+        clouds = [];
+        for (var i=0;i<8;i++) clouds.push({x:Math.random()*W*1.8, y:30+Math.random()*200, s:18+Math.random()*26});
+        updateUI();
+    }
+
+    function updateUI(){
+        scoreEl.textContent = score;
+        var pct = Math.max(0, (pipeW - PIPE_W_MIN) / (PIPE_W_BASE - PIPE_W_MIN)) * 100;
+        pipeBar.style.width = pct.toFixed(1) + '%';
+        pipeBar.className = 'bar-in' + (pct < 45 ? ' thin' : '');
+        timeEl.textContent = timeLeft.toFixed(1);
+        timeBd.className = 'board time' + (timeLeft <= 5 ? ' danger' : '');
+    }
+
+    function spawnBird(){
+        var r = rnd(BIRD_R_MIN, BIRD_R_MAX);
+        var isBlack = Math.random() < BLACK_CHANCE;
+        var pL = PIPE_X - pipeW/2;
+        // ★ 出生就在水管 x 通道里，贴着左内壁，绝不生成在管外
+        var x = pL + r + 2;
+        var y = H/2 + (Math.random()-0.5) * Math.max(8, (gap - 2*r - 26));
+        y = Math.max(H/2 - 40, Math.min(H/2 + 40, y));
+        var speed = Math.min(BIRD_SPEED_MAX, BIRD_SPEED_BASE + Math.floor(score/5)*BIRD_SPEED_INC);
+        birds.push({
+            x:x, y:y, r:r, speed:speed,
+            color: isBlack ? BLACK_COLOR : BIRD_COLORS[(Math.random()*BIRD_COLORS.length)|0],
+            isBlack:isBlack, alive:true, entered:true, deathTimer:0, wing:Math.random()*6.28
+        });
+    }
+
+    function burst(x,y,color,isBlack){
+        var n = isBlack ? 34 : 24, i, a, s;
+        for (i=0;i<n;i++){
+            a = Math.random()*Math.PI*2; s = 2.2 + Math.random()*6.5;
+            particles.push({x:x,y:y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,r:3+Math.random()*8,color:color,life:1,decay:0.012+Math.random()*0.02});
+        }
+        for (i=0;i<16;i++){
+            a = Math.random()*Math.PI*2; s = 1.0 + Math.random()*4.0;
+            particles.push({x:x,y:y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,r:1.5+Math.random()*3,color:color,life:1,decay:0.03+Math.random()*0.03});
+        }
+        if (isBlack){
+            for (i=0;i<14;i++){
+                a = Math.random()*Math.PI*2; s = 1.2+Math.random()*3;
+                particles.push({x:x,y:y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,r:10+Math.random()*18,color:'#333',life:1,decay:0.03});
+            }
+        }
+    }
+
+    // ================= 更新 =================
+    function update(dt){
+        gameTime += dt;
+        if (shake > 0.2) shake *= 0.85; else shake = 0;
+
+        // 合拢 / 回弹
+        var target = holding ? GAP_SHUT : GAP_BASE;
+        var k = holding ? (1 - Math.pow(1-CLOSE_SPEED, dt)) : (1 - Math.pow(1-OPEN_SPEED, dt));
+        gap += (target - gap) * k;
+        if (holding && gap < GAP_SHUT + 0.5) gap = GAP_SHUT;
+        if (!holding && gap > GAP_BASE - 0.5) gap = GAP_BASE;
+
+        var pL = PIPE_X - pipeW/2, pR = PIPE_X + pipeW/2;
+        var topEdge = H/2 - gap/2, botEdge = H/2 + gap/2;
+
+        // 计时
+        if (state === 'play'){
+            timeLeft -= dt/60;
+            if (timeLeft <= 0){
+                timeLeft = 0;
+                state = 'over';
+                msg = score === 0 ? '30 秒一只都没夹到…' : '时间到！';
+                if (score > best){ best = score; try{localStorage.setItem('jiajia_best', String(best));}catch(e){} }
+                updateUI();
+                return;
+            }
+            sinceSquash += dt;
+
+            spawnTimer += dt;
+            var inPipe = 0;
+            for (var q=0;q<birds.length;q++) if (birds[q].alive && birds[q].x + birds[q].r > pL && birds[q].x - birds[q].r < pR) inPipe++;
+            var interval = Math.max(SPAWN_MIN, SPAWN_BASE - score*3);
+            if (spawnTimer >= interval && gap > 60 && inPipe < MAX_IN_PIPE){ spawnTimer = 0; spawnBird(); }
+        }
+
+        // 鸟
+        var remove = [];
+        for (var i=0;i<birds.length;i++){
+            var b = birds[i];
+            if (!b.alive){
+                b.deathTimer -= dt;
+                if (b.deathTimer <= 0) remove.push(i);
+                continue;
+            }
+            b.x -= b.speed * dt;
+            b.wing += 0.25 * dt;
+
+            var inX = (b.x + b.r > pL && b.x - b.r < pR);
+            if (inX && gap < b.r*2 + 4){
+                var ov = Math.max(0, Math.min(b.y+b.r, botEdge) - Math.max(b.y-b.r, topEdge));
+                if (ov > OVERLAP_EPS){
+                    // ★ 必扁：缝比鸟瘦，沾上就算
+                    b.alive = false; b.deathTimer = 14;
+                    burst(b.x, b.y, b.color, b.isBlack);
+                    if (b.isBlack){
+                        // ★ 水管宽度 -40%，不扣血、不结束
+                        pipeW = Math.max(PIPE_W_MIN, pipeW * (1 - SHRINK_RATIO));
+                        shake = 15;
+                        msg = '黑鸟！水管缩了 40%';
+                    } else {
+                        score++;
+                        shake = 7;
+                        timeLeft = Math.min(ROUND_SECONDS, timeLeft + 1.2); // 夹中回一点时间，手感不至于秒死
+                        msg = '';
+                    }
+                    sinceSquash = 0;
+                    updateUI();
+                    continue;
+                }
+            }
+            // 漏掉：完全穿过才算，不扣血，只记数
+            if (b.entered && b.x + b.r < pL - GRACE_PX){
+                missed++;
+                b.alive = false; b.deathTimer = 0; remove.push(i);
+            }
+            if (b.x + b.r < -80) remove.push(i);
+        }
+        for (var j=remove.length-1;j>=0;j--) birds.splice(remove[j],1);
+
+        // 粒子
+        for (var p=particles.length-1;p>=0;p--){
+            var pt = particles[p];
+            pt.x += pt.vx*dt; pt.y += pt.vy*dt;
+            pt.vy += 0.15*dt; pt.vx *= Math.pow(0.97, dt);
+            pt.life -= pt.decay*dt;
+            if (pt.y > H-70){ pt.vy *= -0.15; pt.y = H-70; }
+            if (pt.life <= 0) particles.splice(p,1);
+        }
+
+        for (var c=0;c<clouds.length;c++){
+            clouds[c].x -= 0.65*dt;
+            if (clouds[c].x < -120){ clouds[c].x = W+120; clouds[c].y = 30+Math.random()*200; }
+        }
+        groundOffset = (groundOffset + 2.6*dt) % 48;
+    }
+
+    // ================= 绘制 =================
+    function drawPipe(lp, topH, botY, lipW, lipH){
+        ctx.fillStyle = '#fff'; ctx.strokeStyle = INK; ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.roundRect(lp, -6, pipeW, topH + 6, 5); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(lp, botY, pipeW, H - botY + 6, 5); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(PIPE_X - lipW/2, topH - lipH, lipW, lipH, 3); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(PIPE_X - lipW/2, botY, lipW, lipH, 3); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#b9b6ad'; ctx.lineWidth = 1.2;
+        for (var i=1;i<=2;i++){
+            var lx = lp + pipeW*i/3;
+            ctx.beginPath(); ctx.moveTo(lx, -6); ctx.lineTo(lx, topH - lipH); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(lx, botY + lipH); ctx.lineTo(lx, H+6); ctx.stroke();
+        }
+        ctx.fillStyle = INK;
+        ctx.beginPath(); ctx.moveTo(PIPE_X-6, topH+4); ctx.lineTo(PIPE_X+6, topH+4); ctx.lineTo(PIPE_X, topH+14); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(PIPE_X-6, botY-4); ctx.lineTo(PIPE_X+6, botY-4); ctx.lineTo(PIPE_X, botY-14); ctx.closePath(); ctx.fill();
+    }
+
+    function draw(){
+        ctx.save();
+        if (shake > 0.5) ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
+
+        ctx.fillStyle = PAPER; ctx.fillRect(0,0,W,H);
+
+        ctx.strokeStyle = GREY_LINE; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(0,H);
+        for (var x=0;x<=W;x+=16){
+            var h = 410 + Math.sin(x*0.014 + gameTime*0.007)*42 + Math.sin(x*0.035 + gameTime*0.013)*14;
+            ctx.lineTo(x,h);
+        }
+        ctx.lineTo(W,H); ctx.stroke();
+
+        for (var c=0;c<clouds.length;c++){
+            var cl = clouds[c];
+            ctx.beginPath(); ctx.ellipse(cl.x, cl.y, cl.s, cl.s*0.58, 0, 0, Math.PI*2); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(cl.x-cl.s*0.8, cl.y+cl.s*0.3); ctx.lineTo(cl.x+cl.s*0.8, cl.y+cl.s*0.3); ctx.stroke();
+        }
+
+        ctx.strokeStyle = INK; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(0,H-70); ctx.lineTo(W,H-70); ctx.stroke();
+        ctx.lineWidth = 1.5;
+        for (var g=-groundOffset; g<W+30; g+=26){ ctx.beginPath(); ctx.moveTo(g,H-70); ctx.lineTo(g+6,H-84); ctx.stroke(); }
+        ctx.strokeStyle = GREY_LINE; ctx.lineWidth = 1;
+        for (var g2=-groundOffset; g2<W+30; g2+=26){ ctx.beginPath(); ctx.moveTo(g2+16,H-70); ctx.lineTo(g2+10,H-52); ctx.stroke(); }
+
+        // 水管（永远画上下一对，合拢时缝趋近 0 → 看上去就是一根）
+        var pL = PIPE_X - pipeW/2;
+        var topH = H/2 - gap/2, botY = H/2 + gap/2;
+        drawPipe(pL, topH, botY, pipeW + 10, 12);
+
+        // 合拢瞬间口子上的「夹!」
+        if (holding && gap < 40){
+            ctx.fillStyle = INK; ctx.textAlign = 'center';
+            ctx.font = 'bold ' + (16 + (40-gap)*0.5).toFixed(0) + 'px "Courier New", monospace';
+            ctx.fillText('夹!', PIPE_X, H/2 + 5);
+        }
+
+        // 粒子
+        for (var p=0;p<particles.length;p++){
+            var pt = particles[p];
+            ctx.globalAlpha = Math.max(0, pt.life);
+            ctx.fillStyle = pt.color;
+            ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r*Math.max(0.2, pt.life), 0, Math.PI*2); ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        // 鸟
+        for (var i=0;i<birds.length;i++){
+            var b = birds[i];
+            if (!b.alive){
+                var t = b.deathTimer/14;
+                ctx.strokeStyle = b.isBlack ? BLACK_COLOR : b.color;
+                ctx.lineWidth = 6; ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(b.x - b.r*1.4*(1-t*0.25), b.y);
+                ctx.lineTo(b.x + b.r*1.4*(1-t*0.25), b.y);
+                ctx.stroke();
+                ctx.lineCap = 'butt';
+                // ×_×
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.6;
+                var ex = b.r*0.55;
+                ctx.beginPath(); ctx.moveTo(b.x-ex-3,b.y-3); ctx.lineTo(b.x-ex+3,b.y+3); ctx.moveTo(b.x-ex+3,b.y-3); ctx.lineTo(b.x-ex-3,b.y+3);
+                ctx.moveTo(b.x+ex-3,b.y-3); ctx.lineTo(b.x+ex+3,b.y+3); ctx.moveTo(b.x+ex+3,b.y-3); ctx.lineTo(b.x+ex-3,b.y+3);
+                ctx.stroke();
+                continue;
+            }
+            ctx.fillStyle = b.color; ctx.strokeStyle = INK; ctx.lineWidth = b.isBlack ? 3 : 2.5;
+            ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+
+            if (b.isBlack){
+                // 黑鸟：白「不」字标，一眼认出来别夹
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold ' + (b.r*1.25).toFixed(0) + 'px "Courier New", monospace';
+                ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                ctx.fillText('不', b.x, b.y + 0.5);
+                ctx.textBaseline = 'alphabetic';
+            } else {
+                ctx.fillStyle = INK;
+                ctx.beginPath(); ctx.arc(b.x - b.r*0.35, b.y - b.r*0.2, b.r*0.2, 0, Math.PI*2); ctx.fill();
+                ctx.beginPath(); ctx.moveTo(b.x-b.r+2,b.y-2); ctx.lineTo(b.x-b.r-9,b.y); ctx.lineTo(b.x-b.r+2,b.y+3); ctx.closePath(); ctx.fill();
+                ctx.beginPath(); ctx.moveTo(b.x+b.r-2,b.y-2); ctx.lineTo(b.x+b.r+7,b.y-5); ctx.lineTo(b.x+b.r+7,b.y+2); ctx.closePath(); ctx.fill();
+                var wy = Math.sin(b.wing)*b.r*0.35;
+                ctx.strokeStyle = INK; ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.arc(b.x+2, b.y+wy, b.r*0.62, 0.3, Math.PI-0.3); ctx.stroke();
+            }
+        }
+
+        // 黑鸟惩罚飘字
+        if (msg && state === 'play' && sinceSquash < 45){
+            ctx.globalAlpha = Math.min(1, (45-sinceSquash)/15);
+            ctx.fillStyle = '#e63946'; ctx.textAlign = 'center';
+            ctx.font = 'bold 22px "Courier New", monospace';
+            ctx.fillText(msg, W/2, H/2 - gap/2 - 26);
+            ctx.globalAlpha = 1;
+        }
+
+        // 开场 / 结束
+        if (state !== 'play'){
+            ctx.fillStyle = 'rgba(247,246,241,0.94)'; ctx.fillRect(0,0,W,H);
+            ctx.strokeStyle = INK; ctx.lineWidth = 3;
+            ctx.strokeRect(24, H/2-160, W-48, 320);
+            ctx.textAlign = 'center'; ctx.fillStyle = INK;
+            if (state === 'ready'){
+                ctx.font = 'bold 38px "Courier New", monospace';
+                ctx.fillText('夹 夹 鸟', W/2, H/2-96);
+                ctx.font = '15px "Courier New", monospace'; ctx.fillStyle = '#555';
+                ctx.fillText('按住 = 上下水管合拢', W/2, H/2-46);
+                ctx.fillText('夹彩鸟 +1，还会回一点时间', W/2, H/2-20);
+                ctx.fillStyle = '#e63946';
+                ctx.fillText('夹到「不」字黑鸟 → 水管缩 40%', W/2, H/2+6);
+                ctx.fillStyle = '#555';
+                ctx.fillText('30 秒一只没夹到就收工', W/2, H/2+32);
+                ctx.fillStyle = INK; ctx.font = 'bold 18px "Courier New", monospace';
+                ctx.fillText('— 点一下开夹 （最佳 ' + best + '）—', W/2, H/2+89);
+
+                // ===== 开场页署名（半透明，自动换行，不挡玩法文字）=====
+                var LINE1 = '本游戏由梁建朗使用';
+                var LINE2 = '智谱清言 · DeepSeek · 元宝 三个AI联合开发';
+                ctx.font = '13px "Courier New", monospace';
+                var markSize = Math.max(11, Math.min(13, W/26));
+                ctx.font = markSize + 'px -apple-system, "PingFang SC", "Microsoft YaHei", "Courier New", monospace';
+                ctx.globalAlpha = 0.42;
+                ctx.fillStyle = INK;
+                ctx.textBaseline = 'alphabetic';
+                ctx.fillText(LINE1, W/2, H/2+128);
+                ctx.fillText(LINE2, W/2, H/2+128 + markSize + 6);
+                ctx.globalAlpha = 1;
+                // 署名上方一条细分隔线
+                ctx.strokeStyle = GREY_LINE; ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(W/2 - Math.max(110, W*0.30), H/2+108);
+                ctx.lineTo(W/2 + Math.max(110, W*0.30), H/2+108);
+                ctx.stroke();
+            } else {
+                ctx.font = 'bold 36px "Courier New", monospace';
+                ctx.fillText('时 间 到', W/2, H/2-72);
+                ctx.font = '26px "Courier New", monospace';
+                ctx.fillText('夹扁 ' + score + ' 只', W/2, H/2-14);
+                ctx.font = '14px "Courier New", monospace'; ctx.fillStyle = '#555';
+                ctx.fillText('溜走 ' + missed + ' 只（不扣东西）· 最佳 ' + best, W/2, H/2+26);
+                ctx.fillText(msg, W/2, H/2+52);
+                ctx.fillStyle = INK; ctx.font = 'bold 18px "Courier New", monospace';
+                ctx.fillText('— 点一下再来 —', W/2, H/2+112);
+            }
+        }
+
+        ctx.restore();
+    }
+
+    // ================= 主循环 =================
+    var last = 0;
+    function loop(ts){
+        try {
+            var t = ts || 0;
+            var dt = last ? (t - last)/16.667 : 1;
+            last = t;
+            if (dt > 3) dt = 3; // 切后台回来别瞬移
+            if (dt <= 0) dt = 1;
+            if (state === 'play') update(dt);
+            else { gameTime += dt*0.5; }
+            draw();
+        } catch(err){
+            var e = document.getElementById('err');
+            e.style.display = 'block';
+            e.textContent = 'ERR: ' + (err && err.message ? err.message : err);
+        }
+        requestAnimationFrame(loop);
+    }
+
+    // ================= 输入（三套全绑，治手机点不动） =================
+    function down(ev){
+        ev.preventDefault();
+        if (state !== 'play'){ reset(); return; }
+        holding = true;
+    }
+    function up(ev){ ev.preventDefault(); holding = false; }
+
+    canvas.addEventListener('touchstart', down, {passive:false});
+    canvas.addEventListener('touchend', up, {passive:false});
+    canvas.addEventListener('touchcancel', up, {passive:false});
+    canvas.addEventListener('mousedown', down);
+    canvas.addEventListener('mouseup', up);
+    canvas.addEventListener('mouseleave', function(){ holding = false; });
+    try {
+        canvas.addEventListener('pointerdown', down, {passive:false});
+        canvas.addEventListener('pointerup', up, {passive:false});
+    } catch(e){}
+    window.addEventListener('blur', function(){ holding = false; });
+    document.addEventListener('visibilitychange', function(){ if (document.hidden) holding = false; });
+    window.addEventListener('resize', function(){ /* canvas 用 CSS 100% 自适应，无需重算 */ });
+
+    // roundRect 兜底（老安卓微信内核没有这API）
+    if (!CanvasRenderingContext2D.prototype.roundRect){
+        CanvasRenderingContext2D.prototype.roundRect = function(x,y,w,h,r){
+            if (w < 2*r) r = w/2; if (h < 2*r) r = h/2;
+            this.moveTo(x+r,y); this.lineTo(x+w-r,y); this.quadraticCurveTo(x+w,y,x+w,y+r);
+            this.lineTo(x+w,y+h-r); this.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+            this.lineTo(x+r,y+h); this.quadraticCurveTo(x,y+h,x,y+h-r);
+            this.lineTo(x,y+r); this.quadraticCurveTo(x,y,x+r,y); return this;
+        };
+    }
+
+    state = 'ready';
+    pipeW = PIPE_W_BASE; gap = GAP_BASE; birds = []; particles = [];
+    clouds = [];
+    for (var i=0;i<8;i++) clouds.push({x:Math.random()*W*1.8, y:30+Math.random()*200, s:18+Math.random()*26});
+    timeLeft = ROUND_SECONDS;
+    updateUI();
+    requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
